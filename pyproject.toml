@@ -9,11 +9,27 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "numpy",
-    "pandas",
-    "finance-datareader",
-    "torch-geometric",
-    "sentence-transformers",
+    "tqdm",
 ]
+
+[dependency-groups]
+dev = ["types-tqdm", "pyright", "basedpyright"]
+
+[tool.pyright]
+include = ["main.py", "src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportImportCycles = "error"
+reportMissingModuleSource = "error"
+reportUninitializedInstanceVariable = "error"
+reportImplicitOverride = "error"
+reportMissingSuperCall = "error"
+reportCallInDefaultInitializer = "error"
+reportImplicitStringConcatenation = "error"
+reportUnusedCallResult = "error"
+reportUnreachable = "error"
+reportDeprecated = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 
 [project.optional-dependencies]
 cpu = ["torch==2.12.1"]
