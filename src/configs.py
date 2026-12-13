@@ -1,5 +1,9 @@
 from __future__ import annotations
-from typing import Tuple
+from typing import (
+    Literal,
+    Optional,
+    Tuple,
+)
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -114,6 +118,33 @@ class EvalConfig:
     frozen=True,
     slots=True,
 )
+class InvestigationConfig:
+    # Leave the original encoder experiment alone unless --investigate is supplied.
+    split: Optional[Literal["val", "test"]] = None
+
+    # Start with three ratios for free. Two acquisitions give a final budget of five.
+    initial_clues: int = 3
+    steps: int = 2
+    top_k: int = 5 # Historical candidates used to estimate disagreement per ratio
+
+    def __post_init__(self):
+        # A one-dimensional cosine only compares signs, not relative magnitudes.
+        if self.initial_clues < 2 or not 1 <= self.steps <= len(FEATURES) - self.initial_clues:
+            raise ValueError(
+                f"Provide at least two clues and one step, at most {len(FEATURES)} in total."
+            )
+
+        if self.top_k < 2:
+            raise ValueError(
+                "Candidate disagreement requires at least two reports."
+            )
+
+
+@dataclass(
+    kw_only=True,
+    frozen=True,
+    slots=True,
+)
 class RuntimeConfig:
     device: str = "auto" # auto, cpu, cuda or cuda:N. Only auto can fall back to CPU.
 
@@ -141,4 +172,5 @@ class ExperimentConfig:
     model: ModelConfig = ModelConfig()
     train: TrainConfig = TrainConfig()
     evaluation: EvalConfig = EvalConfig()
+    investigation: InvestigationConfig = InvestigationConfig()
     runtime: RuntimeConfig = RuntimeConfig()
