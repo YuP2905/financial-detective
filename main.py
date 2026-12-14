@@ -11,6 +11,7 @@ from src.experiment import (
     parse_config,
     resolve_device,
 )
+from src.investigate import investigate
 from src.logger import logger
 from src.train import train
 
@@ -18,7 +19,8 @@ from src.train import train
 def main():
     # Reject an unavailable device before reading the financial reports.
     config = parse_config()
-    device = resolve_device(config.runtime.device)
+    investigation = config.investigation
+    device = resolve_device(config.runtime.device if investigation.split is None else "cpu")
     torch.set_num_threads(config.runtime.cpu_threads)
     logger.info(f"Device: {config.runtime.device} -> {device}")
 
@@ -38,6 +40,16 @@ def main():
 
     # The run snapshot uses the ratio audit written during data preparation.
     run_dir = create_run(config, device)
+
+    # Hold the retriever fixed while comparing ways to spend the same clue budget.
+    if investigation.split is not None:
+        investigate(
+            data,
+            investigation,
+            gallery_seed=config.evaluation.gallery_seed,
+            output_dir=run_dir,
+        )
+        return
 
     # Build the validation masks once and reuse them at every checkpoint.
     validation = retrieval_sets(

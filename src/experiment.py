@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import (
+    Literal,
     Optional,
     Sequence,
 )
@@ -23,6 +24,7 @@ from src.configs import (
     DataConfig,
     EvalConfig,
     ExperimentConfig,
+    InvestigationConfig,
     ModelConfig,
     RuntimeConfig,
     TrainConfig,
@@ -55,6 +57,15 @@ class _Options(Namespace):
         self.budgets: Sequence[int] = defaults.evaluation.budgets
         self.gallery_seed: int = defaults.evaluation.gallery_seed
 
+        # None selects encoder training. A split name selects the investigation instead.
+        self.investigate: Optional[Literal["val", "test"]] = defaults.investigation.split
+
+        # Keep omitted flags distinct from explicit values until we know the mode.
+        # Even --steps 2 without --investigate should fail rather than train an encoder.
+        self.initial_clues: Optional[int] = None
+        self.steps: Optional[int] = None
+        self.top_k: Optional[int] = None
+
         self.device: str = defaults.runtime.device
         self.cpu_threads: int = defaults.runtime.cpu_threads
         self.save_results: bool = defaults.runtime.save_results
@@ -63,7 +74,7 @@ class _Options(Namespace):
 
 def parse_config(argv: Optional[Sequence[str]] = None):
     parser = ArgumentParser(
-        description="Run the financial fingerprint pilot.",
+        description="Run fingerprint retrieval or the financial detective baselines.",
         allow_abbrev=False,
     )
 
@@ -91,14 +102,38 @@ def parse_config(argv: Optional[Sequence[str]] = None):
     _ = parser.add_argument("--temperature", type=float)
     _ = parser.add_argument("--eval-interval", type=int)
 
-    # Preserve the order supplied by the user, e.g. --budgets 5 3 10.
+    # In static retrieval each budget is independent. The five-clue masks need not
+    # contain a particular three-clue mask, unlike consecutive steps in an episode.
     _ = parser.add_argument(
         "--budgets",
         type=int,
         nargs="+",
         help="Clue counts for training, validation and testing.",
     )
+    # Both experiments shuffle historical reports before sorting tied scores.
     _ = parser.add_argument("--gallery-seed", type=int)
+
+    # With no flag, keep the original training pipeline. A bare --investigate runs
+    # validation only; evaluating the held-out companies requires --investigate test.
+    _ = parser.add_argument(
+        "--investigate",
+        nargs="?",
+        const="val",
+        choices=("val", "test"),
+        help="Run CPU masked-cosine investigations instead of training an encoder (default: val).",
+    )
+    # e.g. --initial-clues 3 --steps 2 scores the same query at 3, 4 and 5 clues.
+    # The initial ratios are free. Each action reveals one previously hidden ratio.
+    _ = parser.add_argument("--initial-clues", type=int)
+    _ = parser.add_argument("--steps", type=int)
+
+    # Top K controls the mean and spread in the observation. All companies still
+    # compete for first place, including those outside the previous top K.
+    _ = parser.add_argument(
+        "--top-k",
+        type=int,
+        help="Historical candidates used to summarize each ratio, independent of Recall@5.",
+    )
 
     _ = parser.add_argument(
         "--device",
@@ -106,6 +141,8 @@ def parse_config(argv: Optional[Sequence[str]] = None):
     )
     _ = parser.add_argument("--cpu-threads", type=int)
 
+    # The processed cache can be shared. Checkpoints, trajectories and metrics
+    # belong to a single run and go under a separate results directory.
     _ = parser.add_argument("--results-dir", type=Path)
     _ = parser.add_argument(
         "--no-save",
@@ -114,12 +151,25 @@ def parse_config(argv: Optional[Sequence[str]] = None):
         help="Log metrics without creating a run directory.",
     )
 
+    defaults = ExperimentConfig()
     args = parser.parse_args(
         argv,
-        namespace=_Options(ExperimentConfig())
+        namespace=_Options(defaults)
     )
 
-    # Rebuild the frozen configs so CLI overrides go through the same validation as defaults.
+    # The current investigation compares policies using a fixed NumPy retriever.
+    # Reject explicit GPU requests here instead of recording a GPU run that used CPU.
+    if args.investigate is None:
+        if any(v is not None for v in (args.initial_clues, args.steps, args.top_k)):
+            parser.error("Use --investigate with --initial-clues, --steps or --top-k.")
+    elif args.device not in ("auto", "cpu"):
+        parser.error("The masked-cosine investigation runs on CPU. Use --device cpu or auto.")
+
+    # Apply defaults only for missing values. For example, --steps 0 must reach
+    # InvestigationConfig and fail validation instead of falling back to two steps.
+    base = defaults.investigation
+
+    # Rebuild the frozen configs so command line and Python callers share validation.
     try:
         return ExperimentConfig(
             data=DataConfig(
@@ -145,6 +195,13 @@ def parse_config(argv: Optional[Sequence[str]] = None):
                 budgets=tuple(args.budgets),
                 gallery_seed=args.gallery_seed,
             ),
+            investigation=InvestigationConfig(
+                split=args.investigate,
+                initial_clues=base.initial_clues if args.initial_clues is None else args.initial_clues,
+                steps=base.steps if args.steps is None else args.steps,
+                top_k=base.top_k if args.top_k is None else args.top_k,
+            ),
+
             runtime=RuntimeConfig(
                 device=args.device,
                 save_results=args.save_results,
@@ -157,7 +214,8 @@ def parse_config(argv: Optional[Sequence[str]] = None):
 
 
 def resolve_device(requested: str):
-    # Respect an explicit CPU request even if a GPU is available.
+    # The entry point passes cpu for investigation. During encoder training only
+    # auto may fall back to CPU when CUDA is unavailable.
     if requested == "cpu" or (requested == "auto" and not torch.cuda.is_available()):
         return torch.device("cpu")
 
@@ -212,10 +270,14 @@ def create_run(config: ExperimentConfig, device: torch.device):
     audit = config.data.output_dir / "annual_ratios.csv"
     status = _git("status", "--porcelain")
 
+    # Both modes write metrics for the same split names. Keep the encoder's
+    # checkpoints separate from the detective's trajectories and evidence.
+    method = "contrastive" if config.investigation.split is None else "investigation"
+
     # Keep both the requested device (e.g. auto) and the one used (e.g. cuda:0).
     snapshot = {
         **asdict(config),
-        "method": "contrastive",
+        "method": method,
         "resolved_device": str(device),
 
         "python": python_version(),
@@ -230,7 +292,7 @@ def create_run(config: ExperimentConfig, device: torch.device):
     }
 
     # The random suffix keeps runs started in the same second in separate directories.
-    parent = config.runtime.results_dir / "contrastive"
+    parent = config.runtime.results_dir / method
     parent.mkdir(parents=True, exist_ok=True)
     prefix = datetime.now().strftime("%Y%m%d_%H%M%S_")
     directory = Path(
