@@ -1,32 +1,25 @@
 from __future__ import annotations
-from typing import (
-    List,
-    Literal,
-    Optional,
-    TYPE_CHECKING,
-)
+from typing import TYPE_CHECKING
+
 if TYPE_CHECKING:
+    from typing import (
+        List,
+        Literal,
+    )
     from numpy.typing import NDArray
-    from pathlib import Path
     from src.configs import EvalConfig
     from src.dataset import FingerprintData
     from src.history import Snapshot
-    from src.model import FingerprintEncoder
 
-from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import combinations
-import csv
 import numpy as np
 
-from src.baseline import masked_cosine
 from src.dataset import (
-    GALLERY_YEAR,
-    QUERY_YEAR,
+    VALIDATION_YEAR,
     QueryData,
 )
 from src.load import FEATURES
-from src.logger import logger
 
 
 @dataclass(
@@ -55,7 +48,7 @@ class Ranking:
     slots=True,
 )
 class RetrievalSet:
-    split: "Literal['val', 'test']"
+    split: "Literal['val']"
     budget: int  # Number of visible ratios per query
 
     # G fingerprints, N query companies, M masks per company, F ratios.
@@ -106,84 +99,97 @@ class RetrievalSet:
 
 def retrieval_sets(
     data: "FingerprintData",
-    split: Literal["val", "test"],
+    split: str,
     config: "EvalConfig",
     *,
-    snapshot: Optional["Snapshot"] = None,
+    snapshot: "Snapshot",
 ):
-    if snapshot is None:
-        gallery_rows = data.indices(split, GALLERY_YEAR)
-        query_rows = data.indices(split, QUERY_YEAR[split])
-        np.random.default_rng(config.gallery_seed).shuffle(gallery_rows)
-        gallery_codes = [data.stock_code.item(int(i)) for i in gallery_rows]
-        gallery = data.observe(
-            gallery_rows,
-            budget=len(FEATURES),
-            seed=config.gallery_seed,
-        ) # (G, F)
-    else:
-        if split != "val":
-            raise ValueError(
-                "Historical snapshots are for validation only."
-            )
-        gallery_codes = snapshot.codes
-        query_rows = snapshot.queries
-        gallery = QueryData(
-            values=snapshot.values,
-            visible=np.ones_like(snapshot.values, dtype=np.bool_),
+    # Reject training rows and other fiscal years before pairing by stock code.
+    query_rows = snapshot.queries  # (N,), indices into the original report matrix
+    if (
+        split != "val"
+        or query_rows.ndim != 1
+        or np.any(query_rows < 0)
+        or np.any(query_rows >= len(data.year))
+        or not np.equal(data.split[query_rows], split).all()
+        or not np.equal(data.year[query_rows], VALIDATION_YEAR).all()
+    ):
+        raise ValueError(
+            f"Expected a validation snapshot with {VALIDATION_YEAR} queries."
         )
 
     # Rebuild the code-to-column mapping after shuffling. Every query needs one match.
-    query_codes = [data.stock_code.item(int(i)) for i in query_rows]
+    gallery_codes = snapshot.codes
+    query_codes = [
+        data.stock_code.item(query_rows.item(i))
+        for i in range(len(query_rows))
+    ]
     columns = {code: i for i, code in enumerate(gallery_codes)}
     if (
-        not columns
+        len(columns) < 2
         or len(columns) != len(gallery_codes)
         or len(columns) != len(query_rows)
         or set(columns) != set(query_codes)
     ):
         raise ValueError(
-            f"Expected one gallery and one query per company in {split}."
+            "Expected one fingerprint and one query per validation company."
         )
 
     target = np.asarray(
         [columns[code] for code in query_codes],
         dtype=np.intp,
-    ) # (N,)
+    )  # (N,), target[i] is a gallery column, not a row in the source data
 
-    # Only the newer reports are masked.
-    values = (data.ratios[query_rows] - data.mean) / data.std # (N, F)
+    # Historical fingerprints are already standardized and fully visible. Apply
+    # the same training statistics to each query before masking any ratios.
+    gallery = QueryData(
+        values=snapshot.values,
+        visible=np.ones_like(snapshot.values, dtype=np.bool_),
+    )
+    values = (data.ratios[query_rows] - data.mean) / data.std  # (N, F)
+    if (
+        gallery.values.shape != (len(columns), len(FEATURES))
+        or not np.isfinite(gallery.values).all()
+        or not np.isfinite(values).all()
+    ):
+        raise ValueError(
+            "Expected complete, finite fingerprints and queries."
+        )
 
-    # For 3, 5 and 10 clues, each company has 120, 252 and 1 query masks, respectively.
-    sets: List[RetrievalSet] = []
+    # For 3, 4 and 5 clues, each company has 120, 210 and 252 masks, respectively.
+    sets: "List[RetrievalSet]" = []
     for budget in config.budgets:
         subsets = list(
             combinations(
                 range(len(FEATURES)),
-                budget
+                budget,
             )
         )
 
-        # Keep the readable clue names aligned with the mask rows for the rankings CSV.
+        # Each subset defines one mask. Keep its ratio names in feature order
+        # so a recorded clue list identifies the exact visible columns.
         masks = np.zeros(
             (len(subsets), len(FEATURES)),
-            dtype=np.bool_
-        ) # (M, F)
-        clues: List[str] = []
+            dtype=np.bool_,
+        )  # (M, F), True means the ratio is visible
+        clues: "List[str]" = []
         for i, subset in enumerate(subsets):
             masks[i, list(subset)] = True
             clues.append("|".join(FEATURES[j] for j in subset))
 
-        # Apply the same M masks to every company before flattening the first two axes.
+        # Broadcast the same M masks across firms. Zero out hidden entries after
+        # standardization, so they reveal neither an amount nor a feature mean.
         masked = np.where(
-            masks[None, :, :],  # (1, M, F)
-            values[:, None, :], # (N, 1, F)
+            masks[None, :, :],   # (1, M, F)
+            values[:, None, :],  # (N, 1, F)
             np.float32(0),
-        ) # (N, M, F)
+        )  # (N, M, F)
 
+        # Flatten company and mask axes together. Repeat the mask block in the
+        # same order so rank_scores can recover each company's M rankings.
         query = QueryData(
-            values=masked.reshape(-1, len(FEATURES)),     # (N * M, F)
-            visible=np.tile(masks, (len(query_rows), 1)), # (N * M, F)
+            values=masked.reshape(-1, len(FEATURES)),      # (N * M, F)
+            visible=np.tile(masks, (len(query_rows), 1)),  # (N * M, F)
         )
 
         sets.append(
@@ -200,105 +206,3 @@ def retrieval_sets(
         )
 
     return sets
-
-
-def evaluate(
-    model: "FingerprintEncoder",
-    sets: List[RetrievalSet],
-    output_dir: Optional["Path"],
-):
-    split = sets[0].split
-
-    with ExitStack() as files:
-        metrics = rankings = None
-        if output_dir is not None:
-            summary = output_dir / f"{split}_metrics.csv"
-            cases = output_dir / f"{split}_rankings.csv"
-
-            metrics = csv.writer(
-                files.enter_context(
-                    summary.open(
-                        "w",
-                        newline="",
-                        encoding="utf-8",
-                    )
-                )
-            )
-            rankings = csv.writer(
-                files.enter_context(
-                    cases.open(
-                        "w",
-                        newline="",
-                        encoding="utf-8",
-                    )
-                )
-            )
-
-            # One summary row per method and budget, one paired row per query.
-            metrics.writerow((
-                "method",
-                "budget",
-                "companies",
-                "masks",
-                "recall_1",
-                "recall_5",
-                "mrr",
-            ))
-            rankings.writerow((
-                "stock_code",
-                "budget",
-                "clues",
-                "cosine_rank",
-                "contrastive_rank",
-                "cosine_top1",
-                "contrastive_top1",
-            ))
-
-        for batch in sets:
-            budget = batch.budget
-
-            # Use identical query masks, candidate order and tie handling for both methods.
-            cosine = batch.rank_scores(
-                masked_cosine(
-                    batch.query,
-                    batch.gallery.values,
-                )
-            )
-            learned = batch.rank_scores(
-                model.score(
-                    batch.query,
-                    batch.gallery,
-                )
-            )
-
-            for name, result in (("cosine", cosine), ("contrastive", learned)):
-                r1, r5, mrr = result.recall(1), result.recall(5), result.mrr
-                if metrics is not None:
-                    metrics.writerow((
-                        name,
-                        budget,
-                        *result.rank.shape,
-                        r1,
-                        r5,
-                        mrr,
-                    ))
-
-                logger.info(
-                    f"{split:4} | {name:11} | {budget:2} clues | R@1 {r1:.2%} | R@5 {r5:.2%} | MRR {mrr:.4f}"
-                )
-
-            if rankings is None:
-                continue
-
-            # Convert predicted gallery columns back to stock codes, including misses.
-            for i, code in enumerate(batch.query_codes):
-                for j, clues in enumerate(batch.clues):
-                    rankings.writerow((
-                        code,
-                        budget,
-                        clues,
-                        cosine.rank.item(i, j),
-                        learned.rank.item(i, j),
-                        batch.gallery_codes[cosine.top1.item(i, j)],
-                        batch.gallery_codes[learned.top1.item(i, j)],
-                    ))

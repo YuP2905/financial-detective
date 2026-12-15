@@ -8,23 +8,22 @@ if TYPE_CHECKING:
         Tuple,
         assert_type,
     )
-    from numpy.typing import NDArray
     from src.dataset import (
-        QueryData,
+        FingerprintData,
         Split,
-        prepare_data,
     )
     from src.load import get_report_paths
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-
+from unittest.mock import patch
+import csv
 import numpy as np
 
 from src.dataset import (
     EXAMPLE_CODES,
-    FingerprintData,
+    prepare_history,
     select_years,
     split_companies,
 )
@@ -36,35 +35,32 @@ from src.load import (
 
 
 if TYPE_CHECKING:
-    # Check the types seen by callers. No report files are read during tests.
-    paths = assert_type(get_report_paths(Path()), Dict[str, List[Path]])
+    # Verify the manifest and report types without opening the course dataset.
+    paths = assert_type(
+        get_report_paths(Path()),
+        "Dict[str, List[Path]]",
+    )
     reports = read_annual_reports(paths["000020"])
     report = assert_type(reports[2022], AnnualReport)
-    _ = assert_type(report.ratios(), List[Optional[float]])
-    _ = assert_type(split_companies(list(paths), seed=42), Dict[str, Split])
+    _ = assert_type(report.ratios(), "List[Optional[float]]")
 
+    # Company codes remain strings. Array indexing uses integer row positions.
+    _ = assert_type(
+        split_companies(list(paths), seed=42),
+        "Dict[str, Split]",
+    )
     data = assert_type(
-        prepare_data(
+        prepare_history(
             Path(),
             Path(),
             seed=42,
         ),
-        FingerprintData,
+        "FingerprintData",
     )
-    indices = assert_type(
-        data.indices("test", 2025),
-        np.ndarray[Tuple[int], np.dtype[np.intp]],
+    _ = assert_type(
+        data.indices("val", 2024),
+        "np.ndarray[Tuple[int], np.dtype[np.intp]]",
     )
-    query = assert_type(
-        data.observe(
-            indices,
-            budget=3,
-            seed=42,
-        ),
-        QueryData,
-    )
-    _ = assert_type(query.values, NDArray[np.float32])
-    _ = assert_type(query.visible, NDArray[np.bool_])
 
 
 def make_report(
@@ -134,76 +130,100 @@ class AnnualReportTest(TestCase):
     def test_keep_losses_but_reject_invalid_balances(self):
         report = make_report(2022)
         self.assertEqual(report.exclusion_reason(), "")
+
         report.amounts["Inventories"] = -1
         self.assertEqual(report.exclusion_reason(), "negative_balance")
+
+        # Every ratio shares the same denominator.
         report.amounts["Assets"] = 0
         self.assertEqual(report.ratios(), [None] * len(FEATURES))
 
-    def test_late_gallery_disclosure_excludes_both_sides(self):
-        reports = {year: make_report(year) for year in (2022, 2024, 2025)}
-        self.assertEqual(
-            select_years(reports, "val"),
-            {2022: "", 2024: ""},
-        )
+    def test_late_disclosures_and_split_cutoffs(self):
+        reports = {
+            year: make_report(year)
+            for year in (2015, 2020, 2022, 2023, 2024, 2025)
+        }
 
-        # A 2026 correction cannot be used to build the 2022 gallery.
-        reports[2022].receipt = "20260315000001_11011"
+        # The late filing leaves 2020 without a second usable training year.
+        reports[2022].receipt = "20250315000001_11011"
+        train = select_years(reports, "train")
+        self.assertEqual(list(train), list(range(2016, 2023)))
+        self.assertEqual(train[2022], "outside_disclosure_window")
+        self.assertEqual(train[2020], "no_valid_partner")
+
+        val = select_years(reports, "val")
+        self.assertEqual(list(val), list(range(2016, 2025)))
+        self.assertEqual(val[2021], "no_annual_report")
+        self.assertEqual(val[2022], "outside_disclosure_window")
         self.assertEqual(
-            select_years(reports, "test"),
-            {
-                2022: "outside_disclosure_window",
-                2025: "no_valid_partner",
-            },
+            [year for year, reason in val.items() if not reason],
+            [2020, 2023, 2024],
         )
 
 
 class FingerprintTest(TestCase):
     def test_split_is_independent_of_manifest_order(self):
-        codes = [f"{i:06d}" for i in range(500)] + list(EXAMPLE_CODES)
-        codes = sorted(set(codes))
+        # Include the inspected firms in the 500, not in addition to them.
+        codes = [
+            f"{i:06d}"
+            for i in range(10000, 10500 - len(EXAMPLE_CODES))
+        ] + list(EXAMPLE_CODES)
         split = split_companies(codes, seed=42)
+
         self.assertEqual(split, split_companies(codes[::-1], seed=42))
         self.assertTrue(all(split[code] == "train" for code in EXAMPLE_CODES))
-
-    def test_mask_budget_is_nested_and_hides_values(self):
-        # Each visible value should be (1 - 0.5) / 0.25 = 2, each hidden value 0.
-        data = FingerprintData(
-            stock_code=np.array(["0072Z0", "000020"]),
-            year=np.array([2022, 2022], dtype=np.int16),
-            split=np.array(["train", "train"]),
-            ratios=np.ones((2, len(FEATURES)), dtype=np.float32),
-            mean=np.full(
-                len(FEATURES),
-                0.5,
-                dtype=np.float32,
-            ),
-            std=np.full(
-                len(FEATURES),
-                0.25,
-                dtype=np.float32,
-            ),
-        )
-        indices = data.indices("train", 2022)
-        small = data.observe(
-            indices,
-            budget=3,
-            seed=42,
-        )
-        large = data.observe(
-            indices,
-            budget=5,
-            seed=42,
+        self.assertEqual(
+            [list(split.values()).count(s) for s in ("train", "val", "test")],
+            [300, 75, 125],
         )
 
-        # Increasing the budget must not hide any of the first 3 clues.
-        np.testing.assert_array_equal(small.visible.sum(axis=1), 3)
-        np.testing.assert_array_equal(large.visible.sum(axis=1), 5)
-        self.assertFalse(np.any(small.visible & ~large.visible))
-        np.testing.assert_array_equal(small.values[~small.visible], 0)
-        np.testing.assert_array_equal(small.values[small.visible], 2)
-        with self.assertRaises(ValueError):
-            _ = data.observe(
-                indices,
-                budget=0,
-                seed=42,
-            )
+    def test_prepare_history_skips_held_out_firms_and_uses_training_statistics(self):
+        paths = {code: [Path(code)] for code in "ABCDEFGH"}
+        splits = split_companies(list(paths), seed=42)
+        seen: "List[str]" = []
+
+        def read(files: "List[Path]"):
+            # Fail at the point of access, even if the report is filtered out later.
+            code = files[0].name
+            seen.append(code)
+            self.assertNotEqual(splits[code], "test")
+
+            # Training revenue ratios are 1/100 and 1/200. A validation outlier
+            # would change both the mean and standard deviation if it leaked in.
+            reports = {year: make_report(year) for year in range(2021, 2025)}
+            reports[2022].amounts["Assets"] = 200
+            if splits[code] == "val":
+                reports[2024].amounts["Revenue"] = 99999
+            return reports
+
+        with (
+            TemporaryDirectory() as folder,
+            patch("src.dataset.get_report_paths", return_value=paths),
+            patch("src.dataset.read_annual_reports", side_effect=read),
+        ):
+            root = Path(folder)
+            data = prepare_history(root, root, seed=42)
+            with (root / "history_ratios.csv").open(encoding="utf-8-sig") as file:
+                rows = list(csv.DictReader(file))
+
+        self.assertEqual(seen, [code for code in paths if splits[code] != "test"])
+        self.assertEqual({row["stock_code"] for row in rows}, set(seen))
+        self.assertEqual(len(data.indices("train")), 10)
+        self.assertEqual(len(data.indices("val")), 4)
+
+        # Column 3 is Revenue. Statistics have shape (F,), one value per ratio.
+        self.assertEqual(data.mean.item(3), np.float32(0.0075))
+        self.assertEqual(data.std.item(3), np.float32(0.0025))
+
+    def test_constant_training_feature_is_rejected(self):
+        paths = {code: [Path(code)] for code in "ABCDEFGH"}
+        reports = {year: make_report(year) for year in range(2021, 2025)}
+
+        # Identical reports give zero variance, so z-scores are undefined.
+        with (
+            TemporaryDirectory() as folder,
+            patch("src.dataset.get_report_paths", return_value=paths),
+            patch("src.dataset.read_annual_reports", return_value=reports),
+        ):
+            with self.assertRaises(ValueError):
+                _ = prepare_history(Path(folder), Path(folder), seed=42)
