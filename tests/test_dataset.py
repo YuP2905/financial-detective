@@ -91,10 +91,14 @@ class AnnualReportTest(TestCase):
             "item,element_id,currency,2022,2025\n"
             "rcept_no_reprt_code,,,20230315000001_11011,20260315000001_11011\n"
         )
+
         with TemporaryDirectory() as folder:
             balance = Path(folder) / "a_재무상태표(별도).csv"
             income = Path(folder) / "a_포괄손익계산서(별도).csv"
             other = Path(folder) / "a_손익계산서(별도).csv"
+
+            # Zero is a reported amount. A dash and a firm-specific identifier
+            # must both leave the corresponding standard ratio missing.
             _ = balance.write_text(
                 header
                 + "A,ifrs-full_Assets,KRW,100,200\n"
@@ -102,6 +106,8 @@ class AnnualReportTest(TestCase):
                 + "C,entity123_CashAndCashEquivalents,KRW,5,7\n",
                 encoding="utf-8-sig",
             )
+
+            # The blank 2025 cell must not erase revenue from the other statement.
             _ = income.write_text(
                 header + "R,ifrs_Revenue,KRW,50,\n",
                 encoding="utf-8",
@@ -112,6 +118,7 @@ class AnnualReportTest(TestCase):
                 + "R,ifrs-full_Revenue,KRW,170\n",
                 encoding="utf-8",
             )
+
             reports = read_annual_reports([income, other, balance])
 
         # Cash (company-specific item), Inventories (0 vs. -), PPE, Revenue.

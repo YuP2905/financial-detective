@@ -29,6 +29,8 @@ from src.logger import logger
 type Split = Literal["train", "val", "test"]
 
 GALLERY_YEAR = 2022
+TRAIN_END_YEAR = GALLERY_YEAR
+VALIDATION_YEAR = 2024
 QUERY_YEAR = {
     "val": 2024,   # 2022 -> 2024
     "test": 2025,  # 2022 -> 2025
@@ -45,8 +47,10 @@ EXAMPLE_CODES = {"000020", "000040", "005930", "021320", "004440"}
     slots=True,
 )
 class QueryData:
+    # Only the mask distinguishes hidden entries from visible standardized zeros.
     values: "NDArray[np.float32]"  # shape: (num_queries, num_features)
     visible: "NDArray[np.bool_]"   # shape: (num_queries, num_features), True: observed
+
 
 @dataclass(
     kw_only=True,
@@ -126,9 +130,14 @@ def split_companies(
 def select_years(
     reports: Dict[int, "AnnualReport"],
     split: Split,
+    *,
+    temporal: bool = False,
 ):
     if split == "train":
         years = range(2016, GALLERY_YEAR + 1)
+    elif temporal and split == "val":
+        # Eligibility depends on the query year and cutoff, not a 2022 anchor.
+        years = range(2016, QUERY_YEAR[split] + 1)
     else:
         years = (GALLERY_YEAR, QUERY_YEAR[split])
 
@@ -147,7 +156,7 @@ def select_years(
     # A single year cannot form a positive pair. For val/test, drop the
     # corresponding gallery entry as well if the query is missing (and vice versa).
     usable = [year for year, reason in reasons.items() if not reason]
-    if len(usable) == 1:
+    if len(usable) == 1 and not (temporal and split == "val"):
         reasons[usable[0]] = "no_valid_partner"
     return reasons
 
@@ -156,6 +165,8 @@ def _build_dataset(
     paths: Dict[str, List[Path]],
     audit_path: Path,
     seed: int,
+    *,
+    temporal: bool = False,
 ):
     splits = split_companies(
         list(paths),
@@ -191,8 +202,10 @@ def _build_dataset(
         )
         for code in progress:
             split = splits[code]
+            if temporal and split == "test":
+                continue
             reports = read_annual_reports(paths[code])
-            reasons = select_years(reports, split)
+            reasons = select_years(reports, split, temporal=temporal)
 
             for year, reason in reasons.items():
                 report = reports.get(year)
@@ -223,7 +236,8 @@ def _build_dataset(
         [splits[code] for code in codes],
         dtype=np.str_,
     ) # (num_reports,)
-    if set(labels) != {"train", "val", "test"} or not np.isfinite(matrix).all():
+    expected = {"train", "val"} if temporal else {"train", "val", "test"}
+    if set(labels) != expected or not np.isfinite(matrix).all():
         raise ValueError(
             "Empty split or invalid ratios. Check annual_ratios.csv"
         )
@@ -244,6 +258,21 @@ def _build_dataset(
         ratios=matrix,
         mean=mean,
         std=std,
+    )
+
+
+def prepare_history(
+    data_dir: Path,
+    output_dir: Path,
+    seed: int,
+):
+    # Do not reuse the two-year validation cache or open held-out test reports.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return _build_dataset(
+        get_report_paths(data_dir),
+        output_dir / "history_ratios.csv",
+        seed,
+        temporal=True,
     )
 
 
