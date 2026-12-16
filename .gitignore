@@ -4,9 +4,6 @@ yp_*
 AGENTS.md
 _*
 
-/data/external/*
-!/data/external/.gitkeep
-
 /data/processed/*
 !/data/processed/.gitkeep
 
