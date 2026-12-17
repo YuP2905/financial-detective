@@ -13,9 +13,12 @@ _*
 /data/financial_csv_500_companies/companies/*
 !/data/financial_csv_500_companies/companies/.gitkeep
 
+# Keep only the output root. All generated runs stay local.
+/results/*
+!/results/.gitkeep
+
 paper/*.md
 paper/*.pdf
-results/
 
 # System junk
 .DS_Store
