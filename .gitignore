@@ -17,8 +17,14 @@ _*
 /results/*
 !/results/.gitkeep
 
-paper/*.md
-paper/*.pdf
+/paper/**/*.md
+/paper/*.pdf
+/paper/**/*.py
+
+build/
+!/paper/build/
+/paper/build/*
+!/paper/build/.gitkeep
 
 # System junk
 .DS_Store
@@ -35,7 +41,6 @@ __pycache__/
 
 # Distribution / packaging
 .Python
-build/
 develop-eggs/
 dist/
 downloads/

@@ -1,0 +1,141 @@
+\documentclass[conference,a4paper]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,cite,microtype}
+\usepackage[hidelinks]{hyperref}
+
+\title{Financial Detective: Can Five Ratios Identify\\the Firm Behind an Anonymous Annual Report?}
+\author{Yupeng Yang}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Can a firm be identified from five financial ratios after its name and stock code have been removed? We reveal three of ten ratios from an annual report and let a policy select two more, one at a time. We then rank firms by similarity to their earlier reports. Among 59 Korean listed firms, fitted Q-iteration identified the correct firm in 78.25\% of cases, compared with 78.32\% for a fixed order based on year-to-year stability. Averaging all available reports reduced accuracy to 57.29\%. When the latest available report was eight years old, even choosing the best two ratios in hindsight could not match the accuracy achieved with one-year-old reports.
+\end{abstract}
+
+\noindent{\footnotesize Code and results: \url{https://github.com/YuP2905/financial-detective}\par}
+
+\section{Problem Definition}
+Removing names from a dataset need not conceal identities. A few known movie ratings, for instance, can identify a user's record in the Netflix Prize dataset~\cite{narayanan2008deanonymization}. Financial ratios might also identify a firm if they vary less across years within firms than across firms in the same year.
+
+We treat an anonymous annual report as a \emph{query}. Each candidate firm has at least one earlier report, and exactly one candidate issued the query. The system initially sees three of ten ratios. It selects two more sequentially and ranks all candidates after each observation. Identification is correct if the issuing firm ranks first after the fifth ratio.
+
+For example, firm 032960 ranked seventh among 59 candidates when its 2024 report revealed only cash and cash equivalents, inventories, and property, plant and equipment, each relative to total assets. Adding the retained earnings ratio moved it to third. Adding the revenue ratio moved it to first.
+
+Choosing a ratio resembles asking about an attribute in conversational recommendation~\cite{sun2018conversational,lei2020ear}. Here, the issuing firm's identity lets us evaluate every sequence. We ask:
+
+\noindent\textbf{RQ1.} Does adaptive selection outperform a fixed order?\\
+\textbf{RQ2.} Is averaging past reports better than using the latest?\\
+\textbf{RQ3.} Can better selection offset the loss from older reports?
+
+\section{Related Work}
+Record linkage compares fields to determine whether two records refer to the same entity~\cite{fellegi1969linkage}. Financial statements contain enough information to predict a firm's industry~\cite{vanderheijden2022industry}, but firms in the same industry may still be difficult to distinguish. Financial ratios can also revert toward their means at nonlinear rates~\cite{ioannidis2003ratios}. It is therefore unclear whether averaging past reports will suppress temporary fluctuations or obscure recent changes that distinguish a firm.
+
+Active feature acquisition addresses which feature to observe next. Covert et al.~\cite{covert2023dynamic} use conditional mutual information to select features greedily. Valancius et al.~\cite{valancius2024acquisition} consider features whose joint value may be missed by a greedy policy. We study how the historical representation of each candidate changes which pairs of features can identify the firm, even when the query stays the same.
+
+\section{Proposed Approach}
+\noindent\textbf{Financial fingerprints.}
+Let $x_{it}$ be the ten ratios of firm $i$ in fiscal year $t$, standardized using training means and standard deviations. For a query in year $T$, the \emph{minimum time gap} $g$ excludes reports more recent than $T-g$. We use $g=1$ unless otherwise stated. Let $H_i$ contain the years of the firm's $L$ most recent eligible reports, or all eligible years if fewer are available. Each firm has one representation, its \emph{financial fingerprint}:
+\begin{equation}
+ f_i=\frac{\sum_{t\in H_i}w_t x_{it}}{\sum_{t\in H_i}w_t}.
+\end{equation}
+For $L=1$, the fingerprint is simply the latest eligible report. For multiple reports, we either give each year equal weight or set $w_t=1/(T-t)$ to favor recent observations. We skip missing years. We rank firms by cosine similarity between the query and each fingerprint, using only the observed ratios in both vectors.
+
+\noindent\textbf{Learning which ratio to observe.}
+At each step, the policy observes ten masked values, ten visibility indicators and the remaining budget. To distinguish leading candidates, it also receives the mean and standard deviation of each ratio across the top five fingerprints and the score gap between the top two firms.
+
+We use fitted Q-iteration (FQI)~\cite{ernst2005batch} to estimate the expected final reward for each action. The reward is one if the correct firm finishes first and zero otherwise. We enumerate all allowed selections on the training reports and fit a separate ridge regression for each step and ratio, working backward. After observing ratio $a$, let $s'$ denote the new state and $U(s')$ the remaining ratios. For a second choice $b$, let $r(a,b)$ be the final rank of the issuing firm. The regression targets are
+\begin{equation}
+ y_2=\mathbf{1}\{r(a,b)=1\},\qquad
+ y_1=\max_{b\in U(s')}\widehat Q_2(s',b).
+\end{equation}
+The first choice can inform the second even without improving the rank. Each regression minimizes mean squared error plus $0.001\lVert\beta\rVert_2^2$ on the slopes. At each step the policy selects the unobserved ratio with the highest estimated value.
+
+\noindent\textbf{Two sources of identification error.}
+An \emph{evaluation case} consists of one query and its three initially observed ratios. For each case we evaluate all $\binom{7}{2}=21$ pairs of additional ratios. A \emph{representation error} occurs if no pair ranks the correct firm first. Under the given fingerprint, similarity measure and budget, no selection policy can succeed in that case. A \emph{selection error} occurs if at least one pair succeeds but the policy selects a pair that fails. These two error rates sum to the overall error rate. A \emph{hindsight oracle} uses the true identity to choose the best pair. Its accuracy is an upper bound, not a prediction available to the policy.
+
+\section{Data Preparation}
+\begin{table}[t]
+\caption{Numerators of the ten ratios. All use year-end \texttt{Assets} as the denominator. Standard IFRS prefixes are omitted.}
+\label{tab:accounts}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{}l@{\extracolsep{\fill}}l@{}}
+\toprule
+Statement & XBRL \texttt{element\_id} \\
+\midrule
+Balance sheet & \texttt{CashAndCashEquivalents} \\
+ & \texttt{Inventories}, \texttt{PropertyPlantAndEquipment} \\
+ & \texttt{CurrentAssets}, \texttt{Liabilities} \\
+ & \texttt{CurrentLiabilities}, \texttt{RetainedEarnings} \\
+\midrule
+Income statement or & \texttt{Revenue}, \texttt{ProfitLoss} \\
+comprehensive & \texttt{dart\_OperatingIncomeLoss} \\
+income statement & \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The course dataset covers 250 KOSPI and 250 KOSDAQ firms. We use separate annual financial statements to keep the reporting entity consistent across firms. We match accounts by XBRL identifier rather than Korean labels, treating \texttt{ifrs\_} and \texttt{ifrs-full\_} as equivalent prefixes and excluding firm-specific identifiers. When both income statements report the same item, we count it once and reject the firm-year if values conflict. Dividing each item in Table~\ref{tab:accounts} by total assets makes firms of different sizes comparable and prevents direct matching on raw amounts.
+
+We treat blanks and dashes as missing but retain zeros and losses. The \texttt{rcept\_no\_reprt\_code} row supplies metadata only. We require annual filings (11011) disclosed in the following calendar year so that earlier reports were public when the query was filed. We require Korean won, positive assets, nonnegative balance-sheet items except equity and retained earnings, and subtotals consistent with their components. Where equity is reported, assets must equal liabilities plus equity within one won. A \emph{valid report} passes these checks and has all ten ratios. Completeness prevents the pattern of missing items from revealing identity.
+
+We assigned 300 firms to training, 75 to validation and 125 to a reserved test group. Five firms inspected during data preparation were assigned to training before random allocation (seed 42). Of 2,100 training firm-years in 2016--2022, 412 lacked separate annual reports, 262 lacked required items, 113 fell outside the disclosure window, 16 had nonannual filing codes and two had invalid assets. Eight more had no valid report in another year. This left 1,287 reports from 218 firms. Of the 75 validation firms, four lacked a 2024 report and 12 lacked required items, including inventories. All 59 remaining firms had a 2023 report and contributed 407 historical reports from 2016--2023, ranging from one to eight per firm.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/decomposition.pdf}
+\caption{Identification outcomes for linear FQI. Each bar partitions all evaluation cases into correct identifications, selection errors and representation errors. (a) We average up to the indicated number of reports per firm with equal weights (59 firms, 7,080 cases). (b) We keep only the latest report meeting each minimum time gap (51 firms, 6,120 cases). Missing years can make the actual gap longer. Comparisons are within panels because the candidate sets differ.}
+\label{fig:errors}
+\end{figure*}
+
+\section{Experimental Design}
+\noindent\textbf{Time and firm splits.} Each training report after a firm's first valid report serves once as a query. All training firms with an earlier report are candidates, yielding 1,069 queries with 181--218 candidates per year. We estimate all normalization and policy parameters from training data through 2022. Validation uses 2024 queries and reports through 2023 from the same 59 validation firms. The test group is reserved for future evaluation.
+
+\noindent\textbf{Policies.} The fixed-order baseline prioritizes ratios with the smallest mean absolute difference between each training query and its own firm's fingerprint. It skips ratios already observed. We compare linear FQI with this baseline, uniform random selection, and the hindsight oracle. We also consider a greedy policy that predicts immediate identification and an FQI variant that replaces ridge regression with a single-hidden-layer neural network.
+
+\noindent\textbf{Evaluation.} For each firm we evaluate all 120 initial triples. All policies share the same ranking rule and evaluation cases. We average random selection over all 21 pairs. Accuracy (Recall@1) is the fraction of cases in which the correct firm ranks first. We also report the fraction ranked in the top five (Recall@5) and mean reciprocal rank (MRR). For each comparison, we average paired differences within each firm, then resample firms 10,000 times with the candidate set held fixed. Brackets give 95\% bootstrap percentile intervals for differences in percentage points.
+
+\noindent\textbf{Historical comparisons.} RQ1 uses only the latest report. For RQ2, we refit each policy using at most one, two, three, five or all available reports under each weighting rule. For RQ3, we hold trained policies fixed and vary $g$ from one to eight years with $L=1$. Requiring valid 2016 and 2024 reports keeps the same 51 firms in every comparison.
+
+\begin{table}[t]
+\caption{Validation on 59 firms. The first three metrics use the latest report. The last two give Recall@1 for all reports with equal or inverse-age weights. Recall is in percent. Bold marks the best policy in each column, excluding the hindsight oracle.}
+\label{tab:results}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{}l@{\extracolsep{\fill}}rrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{Latest report} & \multicolumn{2}{c}{All reports}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-6}
+Policy & R@1 & R@5 & MRR & Equal & Weighted \\
+\midrule
+Initial three ratios & 40.69 & 75.44 & 0.562 & 24.45 & 33.32 \\
+\midrule
+Random & 67.62 & 87.94 & 0.769 & 46.11 & 60.18 \\
+Fixed order & 78.32 & 93.50 & 0.852 & 56.84 & \textbf{72.29} \\
+Greedy & 78.39 & 94.10 & 0.854 & 56.71 & 71.62 \\
+Linear FQI & 78.25 & 94.07 & 0.854 & \textbf{57.29} & 71.10 \\
+Neural FQI & \textbf{79.01} & \textbf{94.56} & \textbf{0.859} & 56.05 & 71.16 \\
+Hindsight oracle & 91.61 & 98.26 & 0.944 & 82.97 & 89.65 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\section{Results}
+\noindent\textbf{RQ1: Linear FQI did not outperform the fixed order.}
+The fixed order improved accuracy over random selection by 10.70 points [7.76, 13.66]. Linear FQI differed from the fixed order by $-0.07$ points [$-1.67$, 1.41] (Table~\ref{tab:results}). Although the two policies chose different pairs in 60\% of cases, their outcomes differed in only 8.2\%. Where identification was possible, 15.50 of the 21 pairs succeeded on average.
+
+\noindent\textbf{RQ2: The latest report alone gave the highest accuracy.}
+Every increase in the number of equally weighted reports reduced linear FQI accuracy (Fig.~\ref{fig:errors}a). Averaging all reports cost 20.96 points [13.47, 28.64] relative to using only the latest. Inverse-age weighting reduced this loss to 7.15 points [2.58, 11.99]. Across nine ways of constructing fingerprints, the largest spread between the fixed, greedy and two FQI policies was 2.10 points.
+
+Equal averaging increased representation errors from 8.39\% to 17.03\% and selection errors from 13.36\% to 25.68\%. Even where identification remained possible, the average number of successful pairs fell from 15.50 to 11.67. The increase in selection errors thus coincided with fewer successful choices, although the advantage of linear FQI over random selection remained similar (10.63 versus 11.18 points).
+
+\noindent\textbf{RQ3: Better selection alone cannot compensate for old reports.}
+Among the same 51 firms, linear FQI accuracy fell from 82.17\% to 29.28\% as the minimum time gap increased from one to eight years (Fig.~\ref{fig:errors}b). With eight-year-old reports, even the hindsight oracle reached only 61.63\%. This upper bound was 20.54 points [12.16, 29.28] below the accuracy linear FQI actually achieved with one-year-old reports.
+
+\section{Limitations and Future Work}
+Requiring complete reports favors firms that disclose inventories. The issuing firm was always among the candidates, and the experiment does not address firms absent from the historical records. Older reports also reflect different accounting rules and economic conditions. The decline with age cannot be attributed solely to changes within firms.
+
+We will evaluate the policies on eligible 2025 queries from the reserved group and add firms that serve only as distractors. We will also learn separate historical weights for each ratio. Comparing the two error rates will show whether more firms become identifiable and whether the policy captures those gains. Finally, we will use industry classifications to test whether incorrect matches disproportionately link firms in the same industry.
+
+\bibliographystyle{ieeetr}
+\bibliography{ref}
+\end{document}
